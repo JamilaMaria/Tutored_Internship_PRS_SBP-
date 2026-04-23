@@ -1,0 +1,455 @@
+#!/bin/bash
+# =============================================================
+# SCRIPT 3 — FIGURES GENERATION
+# Study  : Verma A, 2024 — VA Million Veteran Program
+# Trait  : Systolic Blood Pressure (SBP)
+# =============================================================
+
+module load R/4.5.1
+
+BASE_MVP="/home/ouedraogo/SUPERVISED_PROJECT/MVP_Verma_A"
+TARGET_BASE="/home/ouedraogo/SUPERVISED_PROJECT/TARGET_DATA"
+PRS_DIR="${BASE_MVP}/PRS_results"
+ANALYSIS_DIR="${BASE_MVP}/analysis"
+PLOTS_DIR="${BASE_MVP}/plots"
+LOGS="${BASE_MVP}/logs"
+
+mkdir -p ${ANALYSIS_DIR} ${PLOTS_DIR} ${LOGS} ~/R_libs
+
+echo "============================================================="
+echo "  SCRIPT 3 — FIGURES GENERATION (MVP — Verma 2024)"
+echo "  $(date)"
+echo "============================================================="
+
+# =============================================================
+# STEP 1 — STANDARDISE PRS + COMPUTE DECILES/QUINTILES
+# =============================================================
+echo ""
+echo "--- Step 1: Standardising PRS and computing groups ---"
+
+python3 - <<'PYEOF'
+import math
+
+prs_file   = "/home/ouedraogo/SUPERVISED_PROJECT/MVP_Verma_A/PRS_results/MVP_SBP_PRS.best"
+pheno_file = "/home/ouedraogo/SUPERVISED_PROJECT/TARGET_DATA/phenotype_final.txt"
+std_out    = "/home/ouedraogo/SUPERVISED_PROJECT/MVP_Verma_A/analysis/PRS_standardised.txt"
+dec_out    = "/home/ouedraogo/SUPERVISED_PROJECT/MVP_Verma_A/analysis/decile_results.txt"
+assoc_out  = "/home/ouedraogo/SUPERVISED_PROJECT/MVP_Verma_A/analysis/association_results.txt"
+cov_file   = "/home/ouedraogo/SUPERVISED_PROJECT/TARGET_DATA/covariables/covariables_PC10.txt"
+
+# Read PRS
+prs_data = {}
+with open(prs_file) as f:
+    f.readline()
+    for l in f:
+        p = l.strip().split()
+        if len(p) >= 4:
+            prs_data[p[1]] = float(p[3])
+
+# Read phenotype
+pheno_data = {}
+with open(pheno_file) as f:
+    f.readline()
+    for l in f:
+        p = l.strip().split()
+        if len(p) >= 3:
+            try: pheno_data[p[1]] = float(p[2])
+            except: pass
+
+# Standardise PRS
+vals = list(prs_data.values())
+n   = len(vals)
+moy = sum(vals)/n
+sd  = math.sqrt(sum((v-moy)**2 for v in vals)/(n-1))
+print(f"PRS raw  — Mean: {moy:.6f}  SD: {sd:.6f}")
+
+# Write standardised PRS
+with open(std_out, 'w') as f:
+    f.write("FID\tIID\tPRS\tPRS_std\n")
+    for iid, prs in prs_data.items():
+        prs_std = (prs - moy) / sd
+        f.write(f"{iid}\t{iid}\t{prs:.8f}\t{prs_std:.8f}\n")
+print(f"Standardised PRS written: {std_out}")
+
+# Decile analysis
+common = sorted(
+    [(prs_data[i], pheno_data[i], i)
+     for i in set(prs_data) & set(pheno_data)],
+    key=lambda x: x[0])
+nc = len(common)
+print(f"Individuals for decile analysis: {nc}")
+
+with open(dec_out, 'w') as f:
+    f.write("Decile\tN\tPRS_std_mean\tSBP_mean\tSBP_SD\tSBP_min\tSBP_max\n")
+    ds = nc // 10
+    for d in range(10):
+        s = d*ds; e = (d+1)*ds if d < 9 else nc
+        sub  = common[s:e]
+        prs_v= [(v-moy)/sd for v,_,_ in sub]
+        sbp_v= [s2 for _,s2,_ in sub]
+        nd   = len(sub)
+        pm   = sum(prs_v)/nd
+        sm   = sum(sbp_v)/nd
+        ssd  = math.sqrt(sum((v-sm)**2 for v in sbp_v)/(nd-1))
+        f.write(f"{d+1}\t{nd}\t{pm:.6f}\t{sm:.4f}\t{ssd:.4f}\t{min(sbp_v):.1f}\t{max(sbp_v):.1f}\n")
+print(f"Decile results written: {dec_out}")
+
+# Association analysis
+prs_std_data = {iid: (prs_data[iid]-moy)/sd for iid in prs_data}
+cov_data = {}
+with open(cov_file) as f:
+    for l in f:
+        p = l.strip().split()
+        if len(p) >= 12:
+            cov_data[p[1]] = [float(p[i]) for i in range(2,12)]
+
+ids = list(set(prs_std_data) & set(pheno_data) & set(cov_data))
+print(f"Individuals for association: {len(ids)}")
+
+X = [[1.0, prs_std_data[i]] + cov_data[i] for i in ids]
+y = [pheno_data[i] for i in ids]
+p_n = len(X[0])
+
+def mm(A,B):
+    return [[sum(A[i][k]*B[k][j] for k in range(len(B)))
+             for j in range(len(B[0]))] for i in range(len(A))]
+def tr(A): return [[A[j][i] for j in range(len(A))] for i in range(len(A[0]))]
+def inv(A):
+    n2=len(A); M=[r[:]+[1.0 if i==j else 0.0 for j in range(n2)]
+                  for i,r in enumerate(A)]
+    for c in range(n2):
+        pv=next((r for r in range(c,n2) if abs(M[r][c])>1e-12),None)
+        if pv is None: raise ValueError("Singular")
+        M[c],M[pv]=M[pv],M[c]
+        fc=M[c][c]; M[c]=[v/fc for v in M[c]]
+        for r in range(n2):
+            if r!=c:
+                f2=M[r][c]; M[r]=[M[r][k]-f2*M[c][k] for k in range(2*n2)]
+    return [[M[i][n2+j] for j in range(n2)] for i in range(n2)]
+
+Xt=tr(X); XtX=mm(Xt,X); Xty=mm(Xt,[[v] for v in y])
+beta_v=[b[0] for b in mm(inv(XtX),Xty)]
+yh=[sum(X[i][j]*beta_v[j] for j in range(p_n)) for i in range(len(ids))]
+res=[y[i]-yh[i] for i in range(len(ids))]
+SSr=sum(r**2 for r in res); ym=sum(y)/len(y)
+SSt=sum((v-ym)**2 for v in y); R2=1-SSr/SSt
+sig2=SSr/(len(ids)-p_n)
+XtX_inv=inv(XtX)
+SE_v=[math.sqrt(sig2*XtX_inv[j][j]) for j in range(p_n)]
+
+def tp(t,df):
+    z=abs(t)
+    if z>10: return 0.0
+    return min(1.0,2*math.exp(-0.717*z-0.416*z*z))
+
+df=len(ids)-p_n
+vnames=['Intercept','PRS_std']+[f'PC{i}' for i in range(1,11)]
+print(f"\nAssociation results (SBP ~ PRS_std + PC1-PC10):")
+print(f"N={len(ids)}  R²={R2:.6f} ({R2*100:.3f}%)")
+print(f"{'Variable':<15} {'Beta':>10} {'SE':>8} {'t':>7} {'p':>10}")
+print("-"*52)
+with open(assoc_out,'w') as f:
+    f.write("Variable\tBeta\tSE\tt_stat\tp_value\n")
+    for j in range(p_n):
+        t=beta_v[j]/SE_v[j] if SE_v[j]>0 else 0
+        pv=tp(t,df)
+        mk="***" if pv<0.001 else "**" if pv<0.01 else "*" if pv<0.05 else ""
+        print(f"{vnames[j]:<15} {beta_v[j]:>10.4f} {SE_v[j]:>8.4f} {t:>7.3f} {pv:>10.6f} {mk}")
+        f.write(f"{vnames[j]}\t{beta_v[j]:.6f}\t{SE_v[j]:.6f}\t{t:.6f}\t{pv:.6f}\n")
+    f.write(f"R2\t{R2:.6f}\n"); f.write(f"N\t{len(ids)}\n")
+PYEOF
+
+# =============================================================
+# STEP 2 — GENERATE ALL 8 FIGURES WITH R
+# =============================================================
+echo ""
+echo "--- Step 2: Generating figures with R ---"
+
+Rscript - <<RSCRIPT
+
+.libPaths(c("~/R_libs", .libPaths()))
+library(ggplot2)
+library(scales)
+
+base_mvp   <- "${BASE_MVP}"
+plots_dir  <- "${PLOTS_DIR}"
+prs_file   <- "${ANALYSIS_DIR}/PRS_standardised.txt"
+pheno_file <- "${TARGET_BASE}/phenotype_final.txt"
+dec_file   <- "${ANALYSIS_DIR}/decile_results.txt"
+prsice_file<- "${PRS_DIR}/MVP_SBP_PRS.prsice"
+pca_file   <- "${TARGET_BASE}/covariables/pca_final.eigenvec"
+eval_file  <- "${TARGET_BASE}/covariables/pca_final.eigenval"
+assoc_file <- "${ANALYSIS_DIR}/association_results.txt"
+
+# Save function (no X11)
+save_plot <- function(p, fn, w=8, h=5, dpi=300) {
+  ok <- tryCatch({
+    png(fn, width=w*dpi, height=h*dpi, res=dpi, type="cairo")
+    print(p); dev.off(); TRUE
+  }, error=function(e) FALSE)
+  if (!ok) {
+    sv <- sub("\\.png\$",".svg",fn)
+    svg(sv, width=w, height=h); print(p); dev.off()
+    cat(sprintf("  Saved SVG: %s\n", basename(sv)))
+    return(invisible(NULL))
+  }
+  cat(sprintf("  Saved: %s\n", basename(fn)))
+}
+
+# Common theme
+th <- theme_minimal(base_size=12) +
+  theme(plot.title=element_text(face="bold",size=13,hjust=0.5,margin=margin(b=5)),
+        plot.subtitle=element_text(size=10,hjust=0.5,color="grey50",margin=margin(b=10)),
+        plot.caption=element_text(size=9,color="grey60",hjust=1),
+        axis.title=element_text(size=11),
+        panel.grid.minor=element_blank(),
+        plot.background=element_rect(fill="white",color=NA),
+        panel.background=element_rect(fill="white",color=NA),
+        plot.margin=margin(15,20,15,15))
+
+# Read data
+cat("Reading data files...\n")
+prs   <- read.table(prs_file,  header=TRUE, sep="\t")
+pheno <- read.table(pheno_file,header=TRUE, sep="\t")
+dec   <- read.table(dec_file,  header=TRUE, sep="\t")
+pca   <- read.table(pca_file,  header=FALSE)
+colnames(pca) <- c("FID","IID",paste0("PC",1:20))
+merged <- merge(prs, pheno, by="IID")
+cat(sprintf("Individuals for plots: %d\n", nrow(merged)))
+
+prsice <- tryCatch(
+  read.table(prsice_file, header=TRUE, sep="\t"),
+  error=function(e) read.table(prsice_file, header=TRUE))
+prsice\$Threshold <- as.numeric(as.character(prsice\$Threshold))
+prsice\$R2        <- as.numeric(as.character(prsice\$R2))
+prsice\$Num_SNP   <- as.numeric(as.character(prsice\$Num_SNP))
+prsice <- prsice[!is.na(prsice\$R2) & !is.na(prsice\$Threshold),]
+best_i <- which.max(prsice\$R2)
+
+# ── Figure 1: PRS distribution ───────────────────────────────
+cat("Figure 1: PRS distribution...\n")
+p1 <- ggplot(prs, aes(x=PRS_std)) +
+  geom_histogram(aes(y=after_stat(density)),bins=45,
+    fill="#378ADD",color="white",linewidth=0.15,alpha=0.82) +
+  stat_function(fun=dnorm,
+    args=list(mean=mean(prs\$PRS_std),sd=sd(prs\$PRS_std)),
+    color="#E24B4A",linewidth=1,linetype="dashed") +
+  geom_vline(xintercept=0,linetype="dotted",
+    color="grey40",linewidth=0.7) +
+  annotate("label",x=2.2,y=max(density(prs\$PRS_std)\$y)*0.85,
+    label=sprintf("N = %d\nMean = 0\nSD = 1",nrow(prs)),
+    hjust=0,size=3.4,fill="white",label.size=0.3,color="grey30") +
+  labs(title="Distribution of Polygenic Risk Scores",
+       subtitle="Standardised PRS (Z-score) — MVP Verma 2024 | SBP | AFR",
+       x="Standardised PRS (Z-score)", y="Density",
+       caption="Red dashed: theoretical normal distribution") + th
+save_plot(p1, file.path(plots_dir,"01_PRS_distribution.png"), 8, 5)
+
+# ── Figure 2: R² by threshold ────────────────────────────────
+cat("Figure 2: R2 by threshold...\n")
+p2 <- ggplot(prsice, aes(x=Threshold, y=R2*100)) +
+  geom_area(fill="#378ADD",alpha=0.12) +
+  geom_line(color="#378ADD",linewidth=0.9) +
+  geom_point(color="#378ADD",size=1.5,alpha=0.5) +
+  geom_point(data=prsice[best_i,],aes(x=Threshold,y=R2*100),
+    color="#E24B4A",size=4,shape=18) +
+  geom_vline(xintercept=prsice\$Threshold[best_i],
+    linetype="dashed",color="#E24B4A",linewidth=0.7,alpha=0.6) +
+  annotate("label",x=prsice\$Threshold[best_i]*3,
+    y=prsice\$R2[best_i]*100*0.80,
+    label=sprintf("Best threshold\np = %.2e\nR² = %.3f%%\nSNPs = %d",
+      prsice\$Threshold[best_i],prsice\$R2[best_i]*100,
+      prsice\$Num_SNP[best_i]),
+    hjust=0,size=3.2,color="#E24B4A",fill="white",label.size=0.3) +
+  scale_x_log10(labels=label_scientific()) +
+  labs(title="PRS Predictive Performance by P-value Threshold",
+       subtitle="Variance in SBP explained by PRS — MVP Verma 2024 (AFR)",
+       x="P-value threshold (log scale)", y="R² (%)",
+       caption="Red diamond: best threshold") + th
+save_plot(p2, file.path(plots_dir,"02_R2_by_threshold.png"), 9, 5)
+
+# ── Figure 3: Scatter PRS vs SBP ─────────────────────────────
+cat("Figure 3: Scatter PRS vs SBP...\n")
+lm_fit <- lm(SBP ~ PRS_std, data=merged)
+r2_v   <- summary(lm_fit)\$r.squared
+pval_v <- summary(lm_fit)\$coefficients[2,4]
+beta_v <- coef(lm_fit)[2]
+p3 <- ggplot(merged, aes(x=PRS_std, y=SBP)) +
+  geom_point(alpha=0.25,size=1.3,color="#378ADD") +
+  geom_smooth(method="lm",formula=y~x,color="#E24B4A",
+    fill="#E24B4A",alpha=0.15,linewidth=1,se=TRUE) +
+  annotate("label",x=min(merged\$PRS_std,na.rm=TRUE)+0.3,
+    y=max(merged\$SBP,na.rm=TRUE)*0.97,
+    label=sprintf("β = %.3f mmHg/SD\nR² = %.4f (%.3f%%)\np = %.4f",
+      beta_v,r2_v,r2_v*100,pval_v),
+    hjust=0,vjust=1,size=3.4,fill="white",label.size=0.3,
+    color="grey30",fontface="italic") +
+  labs(title="Association between PRS and Systolic Blood Pressure",
+       subtitle=sprintf("N = %d | MVP Verma 2024 (AFR) — Regression with 95%% CI",
+         nrow(merged)),
+       x="Standardised PRS (Z-score)",
+       y="Systolic Blood Pressure (mmHg)",
+       caption="Each point = one individual") + th
+save_plot(p3, file.path(plots_dir,"03_PRS_vs_SBP_scatter.png"), 8, 6)
+
+# ── Figure 4: SBP by decile ──────────────────────────────────
+cat("Figure 4: SBP by decile...\n")
+dec\$Decile <- factor(dec\$Decile,1:10,paste0("D",1:10))
+dec\$SBP_SE <- dec\$SBP_SD/sqrt(dec\$N)
+sbp_mean_all <- mean(merged\$SBP,na.rm=TRUE)
+cols_d <- colorRampPalette(c("#85B7EB","#378ADD","#F09595","#E24B4A"))(10)
+p4 <- ggplot(dec, aes(x=Decile,y=SBP_mean,fill=Decile)) +
+  geom_col(width=0.72,alpha=0.9,show.legend=FALSE,
+    color="white",linewidth=0.3) +
+  geom_errorbar(aes(ymin=SBP_mean-SBP_SE,ymax=SBP_mean+SBP_SE),
+    width=0.28,linewidth=0.7,color="grey40") +
+  geom_text(aes(label=round(SBP_mean,1)),vjust=-0.8,
+    size=2.8,color="grey30",fontface="bold") +
+  geom_hline(yintercept=sbp_mean_all,linetype="dashed",
+    color="grey50",linewidth=0.8) +
+  annotate("text",x=0.55,y=sbp_mean_all+0.7,
+    label=sprintf("Cohort mean: %.1f mmHg",sbp_mean_all),
+    hjust=0,size=3,color="grey45") +
+  scale_fill_manual(values=cols_d) +
+  coord_cartesian(ylim=c(round(min(dec\$SBP_mean)-3),
+                          round(max(dec\$SBP_mean)+3))) +
+  labs(title="Mean Systolic Blood Pressure by PRS Decile",
+       subtitle="MVP Verma 2024 (AFR) | D1 = lowest PRS, D10 = highest PRS",
+       x="PRS Decile",y="Mean SBP (mmHg)",
+       caption=sprintf("Error bars = SEM | D10 vs D1: %.1f vs %.1f mmHg (Δ=%+.1f)",
+         dec\$SBP_mean[10],dec\$SBP_mean[1],
+         dec\$SBP_mean[10]-dec\$SBP_mean[1])) + th +
+  theme(axis.text.x=element_text(face="bold"))
+save_plot(p4, file.path(plots_dir,"04_SBP_by_decile.png"), 10, 6)
+
+# ── Figure 5: PCA ────────────────────────────────────────────
+cat("Figure 5: PCA PC1 vs PC2...\n")
+eigenval <- read.table(eval_file,header=FALSE)\$V1
+pct_var  <- round(eigenval/sum(eigenval)*100,2)
+p5 <- ggplot(pca, aes(x=PC1,y=PC2)) +
+  geom_point(alpha=0.35,size=1.6,color="#378ADD") +
+  stat_ellipse(color="#E24B4A",linewidth=0.9,
+    linetype="dashed",level=0.95) +
+  stat_ellipse(color="#1D9E75",linewidth=0.6,
+    linetype="dotted",level=0.50) +
+  labs(title="Population Structure — Principal Component Analysis",
+       subtitle=sprintf("Target population: Nanoro (Burkina Faso) | N = %d",nrow(pca)),
+       x=sprintf("PC1 (%.2f%% variance)",pct_var[1]),
+       y=sprintf("PC2 (%.2f%% variance)",pct_var[2]),
+       caption="--- 95% CI | ...... 50% CI") + th
+save_plot(p5, file.path(plots_dir,"05_PCA_PC1_PC2.png"), 7, 6)
+
+# ── Figure 6: Forest plot ────────────────────────────────────
+cat("Figure 6: Forest plot...\n")
+assoc <- read.table(assoc_file,header=TRUE,sep="\t")
+assoc <- assoc[!is.na(assoc\$Beta) &
+               !assoc\$Variable %in% c("R2","N"),]
+assoc\$Beta    <- as.numeric(assoc\$Beta)
+assoc\$SE      <- as.numeric(assoc\$SE)
+assoc\$p_value <- as.numeric(assoc\$p_value)
+assoc\$CI_lo   <- assoc\$Beta-1.96*assoc\$SE
+assoc\$CI_hi   <- assoc\$Beta+1.96*assoc\$SE
+assoc\$Sig     <- ifelse(assoc\$p_value<0.05,"p < 0.05","p >= 0.05")
+assoc\$stars   <- ifelse(assoc\$p_value<0.001,"***",
+                  ifelse(assoc\$p_value<0.01,"**",
+                  ifelse(assoc\$p_value<0.05,"*","")))
+assoc_p <- assoc[assoc\$Variable!="Intercept",]
+assoc_p\$Variable <- factor(assoc_p\$Variable,
+                             levels=rev(assoc_p\$Variable))
+p6 <- ggplot(assoc_p, aes(x=Beta,y=Variable,color=Sig)) +
+  geom_vline(xintercept=0,linetype="dashed",
+    color="grey50",linewidth=0.8) +
+  geom_errorbarh(aes(xmin=CI_lo,xmax=CI_hi),
+    height=0.35,linewidth=0.8) +
+  geom_point(aes(size=Variable=="PRS_std"),shape=18) +
+  geom_text(aes(x=CI_hi,label=stars),hjust=-0.3,
+    size=4,color="#E24B4A",show.legend=FALSE) +
+  scale_color_manual(values=c("p < 0.05"="#E24B4A",
+    "p >= 0.05"="#888780")) +
+  scale_size_manual(values=c("TRUE"=5,"FALSE"=3),guide="none") +
+  labs(title="Association of PRS and Covariates with SBP",
+       subtitle="Model: SBP ~ PRS_std + PC1-PC10 | MVP Verma 2024 (AFR)",
+       x="Regression coefficient (mmHg)",y="",color="Significance",
+       caption="Error bars = 95% CI | *** p<0.001 ** p<0.01 * p<0.05") + th +
+  theme(legend.position="bottom")
+save_plot(p6, file.path(plots_dir,"06_Forest_plot.png"), 10, 7)
+
+# ── Figure 7: SNPs by threshold ──────────────────────────────
+cat("Figure 7: SNPs by threshold...\n")
+p7 <- ggplot(prsice, aes(x=Threshold,y=Num_SNP)) +
+  geom_area(fill="#1D9E75",alpha=0.12) +
+  geom_line(color="#1D9E75",linewidth=0.9) +
+  geom_point(color="#1D9E75",size=1.5,alpha=0.5) +
+  geom_point(data=prsice[best_i,],
+    aes(x=Threshold,y=Num_SNP),
+    color="#E24B4A",size=4,shape=18) +
+  geom_vline(xintercept=prsice\$Threshold[best_i],
+    linetype="dashed",color="#E24B4A",linewidth=0.7,alpha=0.6) +
+  annotate("label",x=prsice\$Threshold[best_i]*3,
+    y=max(prsice\$Num_SNP,na.rm=TRUE)*0.7,
+    label=sprintf("Best threshold\np = %.2e\n%d SNPs",
+      prsice\$Threshold[best_i],prsice\$Num_SNP[best_i]),
+    hjust=0,size=3.2,color="#E24B4A",fill="white",label.size=0.3) +
+  scale_x_log10(labels=label_scientific()) +
+  scale_y_continuous(labels=label_comma()) +
+  labs(title="Number of SNPs Included by P-value Threshold",
+       subtitle="MVP Verma 2024 (AFR) — SBP",
+       x="P-value threshold (log scale)",y="Number of SNPs",
+       caption="Red diamond: best threshold") + th
+save_plot(p7, file.path(plots_dir,"07_SNPs_by_threshold.png"), 9, 5)
+
+# ── Figure 8: Quantile violin+boxplot ───────────────────────
+cat("Figure 8: Quantile violin+boxplot...\n")
+merged\$quintile <- cut(merged\$PRS_std,
+  breaks=quantile(merged\$PRS_std,probs=seq(0,1,0.2),na.rm=TRUE),
+  labels=c("Q1\n(lowest 20%)","Q2","Q3\n(middle 20%)","Q4",
+           "Q5\n(highest 20%)"),include.lowest=TRUE)
+cols_q <- c("#85B7EB","#5DCAA5","#EF9F27","#F0997B","#E24B4A")
+p8 <- ggplot(merged[!is.na(merged\$quintile),],
+             aes(x=quintile,y=SBP,fill=quintile)) +
+  geom_violin(alpha=0.35,color=NA,show.legend=FALSE) +
+  geom_boxplot(width=0.25,alpha=0.85,outlier.size=0.8,
+    outlier.alpha=0.4,show.legend=FALSE,color="grey30") +
+  geom_hline(yintercept=mean(merged\$SBP,na.rm=TRUE),
+    linetype="dashed",color="grey50",linewidth=0.8) +
+  stat_summary(fun=mean,geom="point",shape=23,size=3,
+    fill="white",color="grey20",show.legend=FALSE) +
+  scale_fill_manual(values=cols_q) +
+  labs(title="SBP Distribution by PRS Quintile",
+       subtitle=sprintf("N = %d | MVP Verma 2024 (AFR) | Diamond = mean",
+         sum(!is.na(merged\$quintile))),
+       x="PRS Quintile",y="Systolic Blood Pressure (mmHg)",
+       caption="Violin = full distribution | Box = IQR | Diamond = mean") + th +
+  theme(axis.text.x=element_text(size=9,lineheight=1.2))
+save_plot(p8, file.path(plots_dir,"08_Quantile_violin.png"), 10, 7)
+
+# Summary
+cat("\n=== FIGURES GENERATED ===\n")
+files <- list.files(plots_dir, pattern="\\.(png|svg)$")
+for (fn in files) {
+  sz <- file.size(file.path(plots_dir,fn))
+  cat(sprintf("  %-40s %.0f KB\n",fn,sz/1024))
+}
+cat(sprintf("Total: %d files in %s\n",length(files),plots_dir))
+
+RSCRIPT
+
+echo ""
+echo "--- All output files in ${BASE_MVP} ---"
+echo ""
+echo "QC sumstats:"
+ls -lh ${BASE_MVP}/QC_sumstats/*.txt 2>/dev/null
+echo ""
+echo "PRS results:"
+ls -lh ${BASE_MVP}/PRS_results/MVP_SBP_PRS* 2>/dev/null
+echo ""
+echo "Analysis:"
+ls -lh ${BASE_MVP}/analysis/*.txt 2>/dev/null
+echo ""
+echo "Plots:"
+ls -lh ${BASE_MVP}/plots/*.png ${BASE_MVP}/plots/*.svg 2>/dev/null
+
+echo ""
+echo "============================================================="
+echo "  END SCRIPT 3 — $(date)"
+echo "============================================================="
